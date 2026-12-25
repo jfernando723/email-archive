@@ -1,0 +1,201 @@
+# =============================================================================
+#  Build the email-archive image, prove it, and (for a version tag) publish it.
+#
+#      1. Push a tag named  v<version>   (for example v0.1.0). The tag, the
+#         version in archive/__init__.py and the image named in
+#         docker-compose.yml must all agree, or nothing is built.
+#      2. The image is built twice, on an Intel and on an ARM machine. The
+#         Dockerfile runs the tests during the build, as an ordinary user, so
+#         an image whose tests fail cannot exist.
+#      3. scripts/container-check.sh starts it from docker-compose.yml, gives it
+#         the exports of a made-up family, and exercises it.
+#      4. It is saved as ONE file and loaded into Docker 24, the engine
+#         Synology's Container Manager uses, and started from the compose text.
+#      5. For a tag, and only in the account the compose text points at: both
+#         are pushed to GitHub's container registry under one name, and a
+#         Release is made with the files, their checksums, the compose text and
+#         the lists of what the images contain. A fork builds and proves, and
+#         publishes nothing.
+#      6. Docker 24 downloads the published image without signing in, as the
+#         NAS will, and starts it.
+#
+#  It can also be run by hand (Actions -> Build -> Run workflow) to check that
+#  it still builds. That publishes nothing.
+#
+#  The job that builds holds no permission to publish. Only the "publish" job
+#  does, and it runs nothing but the files the build proved.
+# =============================================================================
+name: Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  what:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+      image: ${{ steps.what.outputs.image }}
+      publish: ${{ steps.what.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+
+      - name: Work out what to build
+        id: what
+        run: |
+          version="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' archive/__init__.py)"
+          image="$(sed -n 's/^ *image: *\([^ ]*\).*/\1/p' docker-compose.yml)"
+          [[ -n "$version" && -n "$image" ]] || { echo "Could not read the version or the image name"; exit 1; }
+          # The compose text must ask for exactly the version being built, or the
+          # image people download will not be the one their project asks for.
+          [[ "$image" == *":$version" ]] || { echo "docker-compose.yml asks for $image but the code is $version"; exit 1; }
+          publish=no
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Tag $GITHUB_REF_NAME but the code is $version"; exit 1; }
+            # Published only from the account the compose text points at. A
+            # fork builds and proves, and publishes nothing.
+            if [[ "$image" == "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/"* ]]; then
+              publish=yes
+            fi
+          fi
+          { echo "version=$version"; echo "image=$image"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: what
+    strategy:
+      matrix:
+        include:
+          - { processor: amd64, runner: ubuntu-24.04 }
+          - { processor: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      image: ${{ needs.what.outputs.image }}
+      name: email-archive-${{ needs.what.outputs.version }}
+      file: email-archive-${{ needs.what.outputs.version }}-${{ matrix.processor }}.tar
+      packages: email-archive-${{ needs.what.outputs.version }}-${{ matrix.processor }}-packages.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+
+      - name: Build (the Dockerfile runs the tests; a failing test fails the build)
+        run: |
+          docker build --pull --provenance=false --progress=plain \
+            --build-arg IMAGE_SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$image" .
+          test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "${{ matrix.processor }}"
+
+      - name: Start it the way the compose file does, and exercise it
+        run: bash scripts/container-check.sh "$image"
+
+      - name: Save as one file, with the list of what is inside it
+        run: |
+          docker save "$image" -o "$file"
+          sha256sum "$file" | tee "$file.sha256"
+          ls -l "$file"
+          cp docker-compose.yml "$name-docker-compose.yml"
+          docker run --rm --entrypoint apk "$image" list --installed > "$packages"
+          cat "$packages"
+          grep "^poppler-utils-.*(GPL" "$packages" >/dev/null
+          grep "^busybox-.*(GPL" "$packages" >/dev/null
+
+      - name: Prove Docker 24 loads that file and starts it from the compose text
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f old-engine >/dev/null 2>&1 || true' EXIT
+          python3 tests/samples.py family
+          docker run -d --privileged --name old-engine -v "$PWD:/work:ro" docker:24.0-dind >/dev/null
+          for _ in $(seq 1 30); do docker exec old-engine docker info >/dev/null 2>&1 && break; sleep 2; done
+          docker exec old-engine docker version --format 'engine {{.Server.Version}}'
+          docker exec old-engine docker load -i "/work/$file"
+          docker exec old-engine docker image inspect "$image" --format 'loaded: {{.RepoTags}} {{.Size}} bytes'
+          docker exec old-engine sh -c 'mkdir -p /volume1/EmailArchive/mail && cp -r /work/family/exports /volume1/EmailArchive/ && chown -R 1031:100 /volume1/EmailArchive'
+          # Docker downloads only an image it does not have; this one it has.
+          docker exec old-engine docker compose -p email-archive -f "/work/$name-docker-compose.yml" up -d
+          for _ in $(seq 1 60); do
+            [[ "$(docker exec old-engine docker logs email-archive 2>&1 | grep -c ' done: read ')" == 5 ]] && break; sleep 5
+          done
+          docker exec old-engine docker logs email-archive
+          docker exec old-engine wget -q -O - http://127.0.0.1:6245/healthz | tee health.json
+          grep -q '"ok": true' health.json
+          test "$(docker exec old-engine sh -c 'find /volume1/EmailArchive/mail -name "*.eml" | wc -l')" = 1200
+
+      - name: Keep the file with this run for a week
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a   # v7.0.1
+        with:
+          name: ${{ env.name }}-${{ matrix.processor }}
+          path: |
+            ${{ env.file }}
+            ${{ env.file }}.sha256
+            ${{ env.packages }}
+            ${{ env.name }}-docker-compose.yml
+          retention-days: 7
+          compression-level: 6
+
+  publish:
+    needs: [what, build]
+    if: needs.what.outputs.publish == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write        # to make the release
+      packages: write        # to push the image to ghcr.io
+    env:
+      image: ${{ needs.what.outputs.image }}
+      version: ${{ needs.what.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c   # v8.0.1
+        with:
+          pattern: email-archive-${{ needs.what.outputs.version }}-*
+          merge-multiple: true
+
+      - name: Check that the files are the ones that were proved, and push them under one name
+        run: |
+          set -euo pipefail
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for processor in amd64 arm64; do
+            file="email-archive-$version-$processor.tar"
+            sha256sum -c "$file.sha256"
+            docker load -i "$file"
+            docker tag "$image" "$image-$processor"
+            docker push "$image-$processor"
+            docker image rm "$image" "$image-$processor"
+          done
+          docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
+          docker buildx imagetools inspect "$image"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "email-archive $version" \
+            --notes "Built and tested from this tag. Read the warning at the top of the README first: this is unreviewed, unsupported software, and nobody maintains it. The image is \`$image\`; the same image is attached as a file for machines that cannot download it: \`amd64\` for Intel processors, \`arm64\` for ARM. The two package lists say exactly what the images contain; see THIRD-PARTY-NOTICES.md." \
+            email-archive-"$version"-*.tar email-archive-"$version"-*.tar.sha256 \
+            email-archive-"$version"-*-packages.txt "email-archive-$version-docker-compose.yml"
+
+  download:
+    needs: [what, publish]
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+
+      - name: Download it as the NAS will, without signing in, and start it
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f old-engine >/dev/null 2>&1 || true' EXIT
+          docker run -d --privileged --name old-engine -v "$PWD:/work:ro" docker:24.0-dind >/dev/null
+          for _ in $(seq 1 30); do docker exec old-engine docker info >/dev/null 2>&1 && break; sleep 2; done
+          docker exec old-engine sh -c 'mkdir -p /volume1/EmailArchive/exports /volume1/EmailArchive/mail && chown -R 1031:100 /volume1/EmailArchive'
+          docker exec old-engine docker compose -p email-archive -f /work/docker-compose.yml up -d
+          for _ in $(seq 1 30); do docker exec old-engine wget -q -O - http://127.0.0.1:6245/healthz > health.json 2>/dev/null && break; sleep 2; done
+          docker exec old-engine docker image inspect "${{ needs.what.outputs.image }}" --format '{{.Architecture}} {{.RepoDigests}}'
+          cat health.json; grep -q '"ok": true' health.json

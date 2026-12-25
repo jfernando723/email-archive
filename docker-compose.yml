@@ -1,0 +1,48 @@
+# email-archive -- the compose text for Synology's Container Manager.
+#
+# Container Manager -> Project -> Create. Project name: email-archive.
+# Path: a new folder, docker/email-archive. Source: "Create docker-compose.yml",
+# and paste everything below. Container Manager downloads the image by itself.
+#
+# BEFORE THIS: a shared folder EmailArchive with two folders in it, exports and
+# mail, both of which the user below can use.
+#
+# WHAT THIS CAN REACH ON THE NAS: those two folders. It can only read the first.
+
+services:
+  email-archive:
+    image: ghcr.io/jfernando723/email-archive:0.1.0
+    container_name: email-archive
+    restart: unless-stopped
+
+    ports:
+      # Home network and VPN only. Never forward it from the internet, in the
+      # router or in DSM's External Access.
+      - "6245:6245"
+
+    volumes:
+      # Where exports from Google and Apple are put. ":ro" = it can only read here.
+      - /volume1/EmailArchive/exports:/exports:ro
+      # The archive itself: one ordinary file for each email. This is what to back up.
+      - /volume1/EmailArchive/mail:/mail
+      # The search index and the password. Made again from the emails if it is lost.
+      - email-archive-index:/index
+
+    # A user of this NAS and the group "users". What is written belongs to them.
+    user: "1031:100"
+    read_only: true                  # the image's own filesystem is immutable
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpu_shares: 256                  # when others want the processor too, they go first
+    pids_limit: 128
+
+    # No `logging:` section, on purpose: with one, Container Manager's Log
+    # screen says "No logs available". The log gets a few lines per import.
+
+volumes:
+  email-archive-index:

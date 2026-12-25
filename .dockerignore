@@ -1,0 +1,5 @@
+# Only these two folders are needed to build the image. Nothing else is handed over.
+*
+!archive
+!tests
+**/__pycache__

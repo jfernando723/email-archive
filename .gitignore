@@ -1,0 +1,23 @@
+# Working files
+.DS_Store
+._*
+__pycache__/
+*.pyc
+
+# ---------------------------------------------------------------------------
+# Real emails must NEVER be committed here. The tests make up their own each
+# time, so no mail file belongs in this repository at all.
+# ---------------------------------------------------------------------------
+exports/
+mail/
+index/
+*.[eE][mM][lL]
+*.[eE][mM][lL][xX]
+*.[mM][bB][oO][xX]
+mbox
+*.[zZ][iI][pP]
+*.[tT][gG][zZ]
+*.[tT][aA][rR]
+*.[tT][aA][rR].[gG][zZ]
+*.[pP][sS][tT]
+*.db
